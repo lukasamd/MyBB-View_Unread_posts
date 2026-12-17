@@ -1,3 +1,11 @@
+Version 2.0.1
+    * Security: enforce forum permission, password, visibility (canviewunapprove, canviewdeleted, showownunapproved), and boardclosed checks in actionNewpost() and XMLHTTP endpoints with proper HTTP status/JSON responses and exit handling
+    * Read tracking: pass explicit tid/fid in getReadTime() (fixes forumsread lookup and PostgreSQL errors), revert premature core threadsread/forumsread/parent-forum updates on partial-page and threaded views, clamp lastmark with threadreadcut and regdate fallback, hook datahandler_user_insert and datahandler_post_insert_thread_end, and skip draft posts
+    * Search, FidMode & PHP 8: sort unread search by t.lastpost DESC without overwriting internal SQL filter state, fix FidMode &amp;fid= URL rewriting (including when counter is off or on non-counter pages) and pid-based lookup, fix CounterPages blank-line parsing, restrict analyzePostbit() to showthread.php, and prevent PHP 8 warnings for guests on search results
+    * Performance & AJAX: skip counter SQL when counter or placeholder is inactive, optimize counter query with t.lastpost pruning and derived COUNT(*), defer initial AJAX poll via unreadPosts.start(), pause polling on hidden tabs, clamp CounterRefreshInterval, pre-cache unreadPosts_threadCSSCode, and avoid resetting MyBB $permissioncache
+    * Frontend JS: fix MyBB 1.8 compound folder class updates (newfolder, dot_newfolder, newhotfolder, etc.) and subject_new to subject_old on mark-read, require JSON {ok: true} before DOM updates, guard #unreadCounter replacement, encapsulate with (function($){...})(jQuery), and use asset_url/bburl
+    * Templates, Installer & Admin CP: preserve customized templates on deactivate ($autocreate = 0), move CSS placeholder to headerinclude (cleaning legacy footer marker), preserve existing users.lastmark and core threadreadcut setting, use DB-appropriate lastmark column type and drop it on uninstall, switch ACP notices to $page->extra_messages (adding threadreadcut warning), and fix EN/PL admin language strings (including StatusMoved)
+
 Version 2.0.0
     * Remove the requirement to replace MyBB core inc/functions_indicators.php
     * Fix PHP 8.2 warnings from missing action/fid input and uninitialized template variables

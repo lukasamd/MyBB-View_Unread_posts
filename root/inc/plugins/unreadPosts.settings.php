@@ -16,28 +16,30 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
- */ 
- 
+ */
+
 /**
  * Disallow direct access to this file for security reasons
- * 
+ *
  */
 if (!defined("IN_MYBB")) exit;
 
 /**
  * Plugin Installator Class
- * 
+ *
  */
 class unreadPostsInstaller
 {
 
     public static function install()
     {
-        global $db, $lang, $mybb;
-        self::uninstall();
+        global $db, $lang;
+
+        $lang->load('unreadPosts');
+        self::removeSettings();
 
         $result = $db->simple_select('settinggroups', 'MAX(disporder) AS max_disporder');
-        $max_disporder = $db->fetch_field($result, 'max_disporder');
+        $max_disporder = (int)$db->fetch_field($result, 'max_disporder');
         $disporder = 1;
 
         $settings_group = array(
@@ -48,7 +50,7 @@ class unreadPostsInstaller
             'isdefault' => '0'
         );
         $db->insert_query('settinggroups', $settings_group);
-        $gid = (int) $db->insert_id();
+        $gid = (int)$db->insert_id();
 
         $setting = array(
             'name' => 'unreadPostsExceptions',
@@ -109,24 +111,24 @@ class unreadPostsInstaller
             'name' => 'unreadPostsCounterRefreshInterval',
             'title' => $db->escape_string($lang->unreadPostsCounterRefreshInterval),
             'description' => $db->escape_string($lang->unreadPostsCounterRefreshIntervalDesc),
-            'optionscode' => 'text',
+            'optionscode' => 'numeric',
             'value' => '30',
             'disporder' => $disporder++,
             'gid' => $gid
         );
         $db->insert_query('settings', $setting);
-        
+
         $setting = array(
             'name' => 'unreadPostsLimit',
             'title' => $db->escape_string($lang->unreadPostsLimit),
             'description' => $db->escape_string($lang->unreadPostsLimitDesc),
-            'optionscode' => 'text',
+            'optionscode' => 'numeric',
             'value' => '500',
             'disporder' => $disporder++,
             'gid' => $gid
         );
         $db->insert_query('settings', $setting);
-        
+
         $setting = array(
             'name' => 'unreadPostsStatusMoved',
             'title' => $db->escape_string($lang->unreadPostsStatusMoved),
@@ -137,7 +139,6 @@ class unreadPostsInstaller
             'gid' => $gid
         );
         $db->insert_query('settings', $setting);
-
 
         $setting = array(
             'name' => 'unreadPostsStatusCounterHide',
@@ -171,7 +172,7 @@ class unreadPostsInstaller
             'gid' => $gid
         );
         $db->insert_query('settings', $setting);
-        
+
         $setting = array(
             'name' => 'unreadPostsThreadStartDate',
             'title' => $db->escape_string($lang->unreadPostsThreadStartDate),
@@ -182,7 +183,7 @@ class unreadPostsInstaller
             'gid' => $gid
         );
         $db->insert_query('settings', $setting);
-        
+
         $setting = array(
             'name' => 'unreadPostsFidMode',
             'title' => $db->escape_string($lang->unreadPostsFidMode),
@@ -194,30 +195,54 @@ class unreadPostsInstaller
         );
         $db->insert_query('settings', $setting);
 
-        // Add last mark field - time when user mark all forums read
-        if (!$db->field_exists("lastmark", "users")) {
-            $db->add_column("users", "lastmark", "INT NOT NULL DEFAULT '0'");
+        // Add lastmark field - time when user marked all forums read
+        $columnDef = ($db->type === 'pgsql' || $db->type === 'sqlite')
+            ? "INT NOT NULL DEFAULT '0'"
+            : "INT UNSIGNED NOT NULL DEFAULT '0'";
+
+        if (!$db->field_exists('lastmark', 'users')) {
+            $db->add_column('users', 'lastmark', $columnDef);
         }
 
-        $db->update_query("users", array("lastmark" => "regdate"), '', '', true);
-        $db->update_query("settings", array("value" => "365"), "name = 'threadreadcut'");
-        
+        // Initialize only uninitialized users using their most recent visit or registration timestamp
+        $db->update_query(
+            'users',
+            array('lastmark' => 'CASE WHEN lastvisit > regdate THEN lastvisit ELSE regdate END'),
+            "lastmark = '0'",
+            '',
+            true
+        );
+
         rebuild_settings();
+    }
+
+
+    private static function removeSettings()
+    {
+        global $db;
+
+        $result = $db->simple_select('settinggroups', 'gid', "name = 'unreadPosts'");
+        $gid = (int)$db->fetch_field($result, 'gid');
+
+        if ($gid > 0) {
+            $db->delete_query('settings', "gid = '{$gid}'");
+            $db->delete_query('settinggroups', "gid = '{$gid}'");
+        }
+
+        $db->delete_query('settings', "name LIKE 'unreadPosts%'");
     }
 
 
     public static function uninstall()
     {
         global $db;
-        
-        $result = $db->simple_select('settinggroups', 'gid', "name = 'unreadPosts'");
-        $gid = (int) $db->fetch_field($result, "gid");
-        
-        if ($gid > 0) {
-            $db->delete_query('settings', "gid = '{$gid}'");
+
+        self::removeSettings();
+
+        if ($db->field_exists('lastmark', 'users')) {
+            $db->drop_column('users', 'lastmark');
         }
-        $db->delete_query('settinggroups', "gid = '{$gid}'");
-        
+
         rebuild_settings();
     }
 

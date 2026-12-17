@@ -36,28 +36,25 @@ $l['unreadPostsStatusCounter'] = 'Unread posts counter';
 $l['unreadPostsStatusCounterDesc'] = 'Add a unread posts counter near the link.';
 
 $l['unreadPostsStatusCounterHide'] = 'Hide "view unread posts" link, when there are no unread';
-$l['unreadPostsStatusCounterHideDesc'] = 'This option hides url for searching unread posts, when there are not unread posts for user. Works only then "Unread posts counter" is enabled.';
+$l['unreadPostsStatusCounterHideDesc'] = 'This option hides the URL for searching unread posts when there are no unread posts for the user. Works only when "Unread posts counter" is enabled.';
 
 $l['unreadPostsLimit'] = 'Results limit for counter';
 $l['unreadPostsLimitDesc'] = 'Limit query results looking for unreads posts for the counter.<br /> The recommended value is 500 or less – more than 10000 will be automatically reduced to 500.<br /> If the search finds more results, it will display information like "500 +".';
 
-$l['unreadPostsStatusMoved'] = 'Enable search "moved posts"';
-$l['unreadPostsStatusMovedDesc'] = 'If enabled, forum can slow down (not recommended on big boards).';
+$l['unreadPostsStatusMoved'] = 'Exclude moved thread redirects';
+$l['unreadPostsStatusMovedDesc'] = 'If enabled, moved thread redirects are excluded from unread queries. This can slow down large boards.';
 
-$l['unreadPostsCounterPages'] = 'Subpages with active unread posts counter posts';
-$l['unreadPostsCounterPagesDesc'] = 'Pages-codes (THIS_SCRIPT constant), on which the unread posts counter will be active active. If not specified, the counter will be active on all pages.';
+$l['unreadPostsCounterPages'] = 'Subpages with active unread posts counter';
+$l['unreadPostsCounterPagesDesc'] = 'Page script names (THIS_SCRIPT constant) on which the unread posts counter will be active. If left empty, the counter will be active on all pages.';
 
 $l['unreadPostsMarkAllReadLink'] = 'Show "Mark all threads read" link in search results';
 $l['unreadPostsMarkAllReadLinkDesc'] = 'If enabled, "mark all threads read" link will be displayed above the search results.';
-
-$l['unreadPostsMarkerStyle'] = 'Unread posts marker style';
-$l['unreadPostsMarkerStyleDesc'] = 'CSS style for unread posts marker in thread view.';
 
 $l['unreadPostsThreadStartDate'] = 'Show thread start date in search results';
 $l['unreadPostsThreadStartDateDesc'] = 'Display thread start date next to thread author in search results.';
 
 $l['unreadPostsFidMode'] = 'Forum (FID) counter / search mode';
-$l['unreadPostsFidModeDesc'] = 'After activation, counter and search will display informaction only about specific forum.';
+$l['unreadPostsFidModeDesc'] = 'After activation, counter and search will display information only about specific forum.';
 
 $l['unreadPostsCounterRefresh'] = 'Refresh counter in background';
 $l['unreadPostsCounterRefreshDesc'] = 'Refresh unread posts counter in background using AJAX.';
@@ -66,3 +63,4 @@ $l['unreadPostsCounterRefreshInterval'] = 'Refresh interval';
 $l['unreadPostsCounterRefreshIntervalDesc'] = 'Interval to refresh counter in seconds.';
 
 $l['unreadPostsLegacyCorePatchWarning'] = 'View Unread Posts no longer requires replacing inc/functions_indicators.php. Restore the original MyBB file before using this plugin version.';
+$l['unreadPostsThreadReadCutWarning'] = 'View Unread Posts requires MyBB\'s "Read Threads in Database (Days)" (threadreadcut) setting to be greater than 0. Unread tracking is currently disabled.';

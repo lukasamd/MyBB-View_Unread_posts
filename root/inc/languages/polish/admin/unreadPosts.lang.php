@@ -41,14 +41,14 @@ $l['unreadPostsStatusCounterHideDesc'] = 'Ta opcja powoduje ukrywanie linku do s
 $l['unreadPostsLimit'] = 'Limit wyników dla licznika';
 $l['unreadPostsLimitDesc'] = 'Limit wyników zapytania szukającego nieprzeczytanych postów dla licznika.<br /> Zalecana wartość 500 lub mniej - powyżej 10000 będzie automatycznie ograniczane do 500.<br /> Jeżeli wyszukiwarka znajdzie więcej wyników, wyświetli w liczniku informację typu "500+".';
 
-$l['unreadPostsStatusMoved'] = 'Włącz uwzględnianie przenoszonych postów przy wyszukiwaniu';
-$l['unreadPostsStatusMovedDesc'] = 'Włączenie opcji może znacznie spowolnić forum (niezalecane na dużych forach).';
+$l['unreadPostsStatusMoved'] = 'Wyklucz przekierowania przeniesionych wątków';
+$l['unreadPostsStatusMovedDesc'] = 'Jeśli włączono, przekierowania po przeniesionych wątkach są wykluczane z zapytań o nieprzeczytane. Włączenie opcji może spowolnić forum (niezalecane na dużych forach).';
 
 $l['unreadPostsCounterPages'] = 'Podstrony z aktywnym licznikiem nieczytanych postów';
 $l['unreadPostsCounterPagesDesc'] = 'Kody podstron (stała THIS_SCRIPT), na których licznik ma być aktywny. W wypadku braku zawartości licznik będzie aktywny na wszystkich stronach.';
 
 $l['unreadPostsMarkAllReadLink'] = 'Wyświetlaj link "Oznacz wszystkie tematy jako przeczytane" w wynikach wyszukiwania';
-$l['unreadPostsMarkAllReadLinkDesc'] = 'Jeżeli włączono, nad listą wyników wyszukiwania będzie wyświatlany link pozwalający na oznaczenie wszystkich tematów jako przeczytane.';
+$l['unreadPostsMarkAllReadLinkDesc'] = 'Jeżeli włączono, nad listą wyników wyszukiwania będzie wyświetlany link pozwalający na oznaczenie wszystkich tematów jako przeczytane.';
 
 $l['unreadPostsThreadStartDate'] = 'Wyświetlanie czasu startu wątku';
 $l['unreadPostsThreadStartDateDesc'] = 'Wyświetla datę rozpoczęcia wątku w wynikach wyszukiwania obok informacji o autorze.';
@@ -63,3 +63,4 @@ $l['unreadPostsCounterRefreshInterval'] = 'Czas odświeżania licznika';
 $l['unreadPostsCounterRefreshIntervalDesc'] = 'Czas w sekundach po którym licznik nieprzeczytanych postów będzie odświeżany.';
 
 $l['unreadPostsLegacyCorePatchWarning'] = 'View Unread Posts nie wymaga już podmiany inc/functions_indicators.php. Przywróć oryginalny plik MyBB przed użyciem tej wersji dodatku.';
+$l['unreadPostsThreadReadCutWarning'] = 'Dodatek View Unread Posts wymaga ustawienia opcji MyBB "Przechowywanie przeczytanych wątków w bazie (dni)" (threadreadcut) na wartość większą niż 0. Śledzenie nieprzeczytanych postów jest obecnie wyłączone.';

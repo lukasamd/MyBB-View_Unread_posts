@@ -17,55 +17,136 @@
  *
  */
 
-$(document).ready(function()
-{
-    $(document).on('click', '.thread_unread', function() {
-        var element = jQuery(this);
-        var tid = element.attr("id");
+(function($) {
+    var unreadPosts = {
 
-        if (!tid) {
-            return;
-        }
+        timeout:         false,
+        interval:        30,
+        enable:          false,
+        fid:             0,
+        hide:            false,
+        postKey:         '',
+        rootUrl:         '',
+        started:         false,
+        lastPollAt:      0,
+        requestInFlight: false,
 
-        tid = tid.replace('thread', '');
+        getXmlhttpUrl: function() {
+            return (unreadPosts.rootUrl ? unreadPosts.rootUrl.replace(/\/+$/, '') + '/' : '') + 'xmlhttp.php';
+        },
 
-        $.ajax({
-            type: "POST",
-            url: "xmlhttp.php",
-            data: {
-                tid: tid,
-                action: 'unreadPosts_markThread',
-                my_post_key: unreadPosts.postKey
-            },
-            success: function() {
-                element.removeClass('thread_unread new');
+        getIntervalMs: function() {
+            return Math.max(5, parseInt(unreadPosts.interval, 10) || 30) * 1000;
+        },
+
+        scheduleNext: function() {
+            if (unreadPosts.timeout) {
+                clearTimeout(unreadPosts.timeout);
+                unreadPosts.timeout = false;
             }
+            if (!unreadPosts.enable) {
+                return;
+            }
+            unreadPosts.timeout = setTimeout(unreadPosts.updateCounter, unreadPosts.getIntervalMs());
+        },
+
+        start: function() {
+            if (!unreadPosts.enable) {
+                return;
+            }
+
+            if (!unreadPosts.lastPollAt) {
+                unreadPosts.lastPollAt = Date.now();
+            }
+
+            if (!unreadPosts.started) {
+                unreadPosts.started = true;
+                if (typeof document !== 'undefined' && document.addEventListener) {
+                    document.addEventListener('visibilitychange', function() {
+                        if (!document.hidden && unreadPosts.enable && (Date.now() - unreadPosts.lastPollAt) >= unreadPosts.getIntervalMs()) {
+                            unreadPosts.updateCounter();
+                        }
+                    });
+                }
+            }
+
+            unreadPosts.scheduleNext();
+        },
+
+        updateCounter: function() {
+            if (!unreadPosts.enable) {
+                return;
+            }
+
+            if (typeof document !== 'undefined' && document.hidden) {
+                unreadPosts.scheduleNext();
+                return;
+            }
+
+            if (unreadPosts.requestInFlight) {
+                return;
+            }
+
+            unreadPosts.requestInFlight = true;
+            unreadPosts.lastPollAt = Date.now();
+
+            $.ajax({
+                type: 'GET',
+                url: unreadPosts.getXmlhttpUrl(),
+                data: {
+                    action: 'unreadPosts_getUnreads',
+                    fid: unreadPosts.fid
+                },
+                dataType: 'html'
+            }).done(function(data) {
+                if (typeof data === 'string' && data.indexOf('id="unreadCounter"') !== -1) {
+                    $('#unreadCounter').replaceWith(data);
+                }
+            }).always(function() {
+                unreadPosts.requestInFlight = false;
+                unreadPosts.scheduleNext();
+            });
+        }
+    };
+
+    window.unreadPosts = unreadPosts;
+
+    $(document).ready(function() {
+        $(document).on('click', '.thread_unread', function() {
+            var element = $(this);
+            var tid = element.attr('id');
+
+            if (!tid || element.data('unreadMarking')) {
+                return;
+            }
+
+            tid = tid.replace('thread', '');
+            element.data('unreadMarking', true);
+
+            $.ajax({
+                type: 'POST',
+                url: unreadPosts.getXmlhttpUrl(),
+                dataType: 'json',
+                data: {
+                    tid: tid,
+                    action: 'unreadPosts_markThread',
+                    my_post_key: unreadPosts.postKey
+                },
+                success: function(response) {
+                    if (!response || response.ok !== true) {
+                        return;
+                    }
+
+                    element.removeClass('thread_unread');
+                    element.attr('class', function(i, cls) {
+                        return (cls || '').replace(/\b(dot_)?new([a-z_]*folder)\b/g, '$1$2');
+                    });
+                    element.closest('tr').find('a.subject_new').removeClass('subject_new').addClass('subject_old');
+                },
+                complete: function() {
+                    element.data('unreadMarking', false);
+                }
+            });
         });
     });
-});
-
-
-var unreadPosts = {
-
-    timeout:    false,
-    interval:   10,
-    enable:     false,
-    fid:        0,
-    hide:       false,
-    postKey:    '',
-
-    updateCounter: function() {
-        if (!unreadPosts.enable) {
-            return;
-        }
-
-        $.get("xmlhttp.php?action=unreadPosts_getUnreads&fid=" + unreadPosts.fid, function(data) {
-            $("#unreadCounter").replaceWith(data);
-        });
-
-        if (unreadPosts.timeout) {
-            clearTimeout(unreadPosts.timeout);
-        }
-        unreadPosts.timeout = setTimeout(function() { unreadPosts.updateCounter(); }, unreadPosts.interval * 1000);
-    }
-};
+})(jQuery);

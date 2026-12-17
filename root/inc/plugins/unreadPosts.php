@@ -30,7 +30,8 @@ if (!defined("IN_MYBB")) {
  * Add plugin hooks
  *
  */
-$plugins->add_hook("global_start", ['unreadPosts', 'addHooks']);
+$plugins->add_hook('global_start', ['unreadPosts', 'addHooks']);
+$plugins->add_hook('datahandler_user_insert', ['unreadPosts', 'setNewUserLastmark']);
 $plugins->add_hook('xmlhttp', ['unreadPosts', 'xmlhttpMarkThread']);
 $plugins->add_hook('xmlhttp', ['unreadPosts', 'xmlhttpGetUnreads']);
 $plugins->add_hook('admin_config_plugins_begin', ['unreadPosts', 'showLegacyCorePatchNotice']);
@@ -50,7 +51,7 @@ function unreadPosts_info()
         'website' => 'https://tkacz.pro',
         'author' => 'Lukasz Tkacz',
         'authorsite' => 'https://tkacz.pro',
-        'version' => '2.0.0',
+        'version' => '2.0.1',
         'guid' => '',
         'compatibility' => '18*',
         'codename' => 'view_unread_posts',
@@ -63,8 +64,10 @@ function unreadPosts_info()
  */
 function unreadPosts_install()
 {
-    require_once('unreadPosts.settings.php');
+    require_once __DIR__ . '/unreadPosts.settings.php';
+    require_once __DIR__ . '/unreadPosts.tpl.php';
     unreadPostsInstaller::install();
+    unreadPostsActivator::installTemplates();
 }
 
 function unreadPosts_is_installed()
@@ -75,7 +78,9 @@ function unreadPosts_is_installed()
 
 function unreadPosts_uninstall()
 {
-    require_once('unreadPosts.settings.php');
+    require_once __DIR__ . '/unreadPosts.tpl.php';
+    require_once __DIR__ . '/unreadPosts.settings.php';
+    unreadPostsActivator::uninstallTemplates();
     unreadPostsInstaller::uninstall();
 }
 
@@ -85,27 +90,14 @@ function unreadPosts_uninstall()
  */
 function unreadPosts_activate()
 {
-    require_once('unreadPosts.tpl.php');
+    require_once __DIR__ . '/unreadPosts.tpl.php';
     unreadPostsActivator::activate();
 }
 
 function unreadPosts_deactivate()
 {
-    require_once('unreadPosts.tpl.php');
+    require_once __DIR__ . '/unreadPosts.tpl.php';
     unreadPostsActivator::deactivate();
-}
-
-/*
-* Template optimize
-* 
-*/
-global $templatelist;
-$templatelist .= ',unreadPosts_link,unreadPosts_counter,unreadPosts_linkCounter,unreadPosts_noData';
-if (defined('THIS_SCRIPT') && THIS_SCRIPT === 'showthread.php') {
-    $templatelist .= ',unreadPosts_postbit';
-}
-if (defined('THIS_SCRIPT') && THIS_SCRIPT === 'search.php') {
-    $templatelist .= ',unreadPosts_markAllReadLink,unreadPosts_threadStartDate';
 }
 
 /**
@@ -117,16 +109,18 @@ class unreadPosts
     // SQL Where Statement
     private static $where = '';
 
-    // SQL Where Statement
+    // Current forum ID (when FidMode is enabled)
     private static $fid = 0;
 
     // Thread read time
     private static $readTime = 0;
 
     // Stored thread/forum read state before MyBB core marks the thread read.
+    private static $hadThreadRead = false;
     private static $threadReadTime = 0;
     private static $forumReadTime = 0;
     private static $hadForumRead = false;
+    private static $parentForumReads = [];
 
     // Thread last post time
     private static $lastPostTime = 0;
@@ -161,37 +155,72 @@ class unreadPosts
      */
     public static function addHooks()
     {
-        global $db, $mybb, $plugins;
+        global $db, $mybb, $plugins, $templatelist;
+
+        // Always initialize search result template placeholders (prevents PHP 8 warnings for guests)
+        $plugins->add_hook('search_results_thread', ['unreadPosts', 'modifySearchResultThread']);
+
+        $uid = self::getUserValue('uid');
+        if ($uid <= 0) {
+            return;
+        }
+
+        // Pre-cache templates for registered users before global.php caches $templatelist
+        $extraTemplates = 'unreadPosts_link,unreadPosts_counter,unreadPosts_linkCounter,unreadPosts_noData';
+        if (defined('THIS_SCRIPT') && THIS_SCRIPT === 'showthread.php') {
+            $extraTemplates .= ',unreadPosts_postbit,unreadPosts_threadCSSCode';
+        }
+        if (defined('THIS_SCRIPT') && THIS_SCRIPT === 'search.php') {
+            $extraTemplates .= ',unreadPosts_markAllReadLink,unreadPosts_threadStartDate,unreadPosts_threadCSSCode';
+        }
+        if (!empty($templatelist)) {
+            $templatelist .= ',' . $extraTemplates;
+        } else {
+            $templatelist = $extraTemplates;
+        }
+
+        // Require database read tracking (threadreadcut > 0)
+        $hasReadCut = !empty($mybb->settings['threadreadcut']) && (int)$mybb->settings['threadreadcut'] > 0;
+        if (!$hasReadCut) {
+            return;
+        }
 
         // Enable fid mode?
         if (self::getConfig('FidMode')) {
             self::$fid = self::getInput('fid', MyBB::INPUT_INT);
-            if (!self::$fid && self::getInput('tid', MyBB::INPUT_INT)) {
+            if (!self::$fid) {
                 $tid = self::getInput('tid', MyBB::INPUT_INT);
-                $result = $db->simple_select("threads", "fid", "tid='{$tid}'");
-                self::$fid = (int)$db->fetch_field($result, "fid");
+                if ($tid > 0) {
+                    $result = $db->simple_select('threads', 'fid', "tid='{$tid}'");
+                    self::$fid = (int)$db->fetch_field($result, 'fid');
+                }
+            }
+            if (!self::$fid) {
+                $pid = self::getInput('pid', MyBB::INPUT_INT);
+                if ($pid > 0) {
+                    $result = $db->simple_select('posts', 'fid', "pid='{$pid}'");
+                    self::$fid = (int)$db->fetch_field($result, 'fid');
+                }
             }
         }
 
-        $plugins->add_hook("member_do_register_end", ['unreadPosts', 'updateLastmark']);
+        $mybb->user['lastmark'] = self::getEffectiveLastmark();
+
         $plugins->add_hook('misc_markread_end', ['unreadPosts', 'updateLastmark']);
         $plugins->add_hook('misc_markread_forum', ['unreadPosts', 'cleanupForumReadData']);
 
-        if (self::getUserValue('uid') > 0) {
-            $mybb->user['lastmark'] = self::getUserValue('lastmark');
+        $plugins->add_hook('postbit', ['unreadPosts', 'analyzePostbit']);
+        $plugins->add_hook('showthread_start', ['unreadPosts', 'getReadTime']);
+        $plugins->add_hook('showthread_linear', ['unreadPosts', 'markShowthreadLinear']);
+        $plugins->add_hook('showthread_threaded', ['unreadPosts', 'markShowthreadLinear']);
 
-            $plugins->add_hook("postbit", ['unreadPosts', 'analyzePostbit']);
-            $plugins->add_hook('showthread_start', ['unreadPosts', 'getReadTime']);
-            $plugins->add_hook("showthread_linear", ['unreadPosts', 'markShowthreadLinear']);
+        $plugins->add_hook('datahandler_post_insert_post_end', ['unreadPosts', 'newThreadOrReplyMark']);
+        $plugins->add_hook('datahandler_post_insert_thread_end', ['unreadPosts', 'newThreadOrReplyMark']);
 
-            $plugins->add_hook('datahandler_post_insert_post_end', ['unreadPosts', 'newThreadOrReplyMark']);
+        $plugins->add_hook('global_end', ['unreadPosts', 'actionNewpost']);
+        $plugins->add_hook('pre_output_page', ['unreadPosts', 'modifyOutput']);
 
-            $plugins->add_hook('global_end', ['unreadPosts', 'actionNewpost']);
-            $plugins->add_hook("pre_output_page", ['unreadPosts', 'modifyOutput']);
-
-            $plugins->add_hook('search_start', ['unreadPosts', 'doSearch']);
-            $plugins->add_hook("search_results_thread", ['unreadPosts', 'modifySearchResultThread']);
-        }
+        $plugins->add_hook('search_start', ['unreadPosts', 'doSearch']);
     }
 
 
@@ -206,10 +235,12 @@ class unreadPosts
         $action = self::getInput('action');
         $tid = self::getInput('tid', MyBB::INPUT_INT);
 
-        // Change action for guests or mode 0
-        if (!self::getConfig('StatusActionUnread') || !$tid || THIS_SCRIPT !== 'showthread.php' || $action !== 'lastpost') {
+        // Change action for disabled mode, wrong script/action, or disabled DB read tracking
+        if (!self::getConfig('StatusActionUnread') || !$tid || !defined('THIS_SCRIPT') || THIS_SCRIPT !== 'showthread.php' || $action !== 'lastpost' || empty($mybb->settings['threadreadcut'])) {
             return;
         }
+
+        $lang->load('showthread');
 
         // Get thread data
         $thread = get_thread($tid);
@@ -217,50 +248,93 @@ class unreadPosts
             error($lang->error_invalidthread);
         }
 
-        // Visible for moderators
-        $visibleonly = "AND visible='1'";
-        $ismod = false;
-        if (is_moderator($thread['fid'])) {
-            $visibleonly = " AND (visible='1' OR visible='0')";
-            $ismod = true;
+        // Let showthread.php handle moved-thread redirect stubs
+        if (strpos((string)$thread['closed'], 'moved|') === 0) {
+            return;
         }
 
-        // Make sure we are looking at a real thread here.
-        if (!$thread['tid'] || ($thread['visible'] == 0 && $ismod == false) || ($thread['visible'] > 1 && $ismod == true)) {
+        $fid = (int)$thread['fid'];
+        $forum = get_forum($fid);
+        if (!$forum || $forum['type'] !== 'f') {
+            error($lang->error_invalidforum);
+        }
+
+        $forumpermissions = forum_permissions($fid);
+        if (empty($forumpermissions['canview']) || empty($forumpermissions['canviewthreads'])) {
+            error_no_permission();
+        }
+
+        $uid = self::getUserValue('uid');
+        if (!empty($forumpermissions['canonlyviewownthreads']) && (int)$thread['uid'] !== $uid) {
+            error_no_permission();
+        }
+
+        if (!forum_password_validated($forum, true, true)) {
+            return;
+        }
+
+        // Match showthread.php visibility checks for unapproved/deleted threads and posts
+        $ismod = is_moderator($fid);
+        $canViewUnapproved = $ismod && is_moderator($fid, 'canviewunapprove');
+        $canViewDeleted = $ismod && is_moderator($fid, 'canviewdeleted');
+
+        $visibleStates = ['1'];
+        if ($canViewDeleted) {
+            $visibleStates[] = '-1';
+        }
+        if ($canViewUnapproved) {
+            $visibleStates[] = '0';
+        }
+
+        $ownUnapprovedAllowed = !empty($mybb->settings['showownunapproved']) && (int)$thread['visible'] === 0 && (int)$thread['uid'] === $uid;
+
+        if (((int)$thread['visible'] !== 1 && !$ismod && !$ownUnapprovedAllowed)
+            || ((int)$thread['visible'] === 0 && !$canViewUnapproved && !$ownUnapprovedAllowed)
+            || ((int)$thread['visible'] === -1 && !$canViewDeleted)) {
             error($lang->error_invalidthread);
         }
 
-        // Get read data
-        self::getReadTime();
+        $visibleCondition = 'visible IN (' . implode(',', $visibleStates) . ')';
+        if (!empty($mybb->settings['showownunapproved']) && $uid > 0) {
+            $visibleonly = " AND ({$visibleCondition} OR (visible=0 AND uid='{$uid}'))";
+        } else {
+            $visibleonly = " AND {$visibleCondition}";
+        }
+
+        // Get read data using explicit tid and fid
+        self::getReadTime((int)$thread['tid'], $fid);
 
         // Next, find the proper pid to link to.
-        $options = array(
-            "limit_start" => 0,
-            "limit" => 1,
-            "order_by" => "dateline",
-            "order_dir" => "asc"
-        );
+        $options = [
+            'limit_start' => 0,
+            'limit' => 1,
+            'order_by' => 'dateline, pid',
+            'order_dir' => 'asc',
+        ];
 
-        // Get newest post
-        $query = $db->simple_select("posts", "pid",
-            "tid='{$thread['tid']}' AND dateline > '" . self::$readTime . "' {$visibleonly}", $options);
+        // Get oldest unread post
+        $query = $db->simple_select(
+            'posts',
+            'pid',
+            "tid='{$thread['tid']}' AND dateline > '" . (int)self::$readTime . "'{$visibleonly}",
+            $options
+        );
         $newpost = $db->fetch_array($query);
 
         if (!empty($newpost['pid'])) {
             $highlight = '';
             $highlightInput = self::getInput('highlight');
             if ($highlightInput !== '') {
-                $string = "&";
+                $string = '&';
                 $seoSupport = isset($_SERVER['SEO_SUPPORT']) ? (int)$_SERVER['SEO_SUPPORT'] : 0;
-                if ($mybb->settings['seourls'] == "yes" || ($mybb->settings['seourls'] == "auto" && $seoSupport == 1)) {
-                    $string = "?";
+                if ($mybb->settings['seourls'] == 'yes' || ($mybb->settings['seourls'] == 'auto' && $seoSupport == 1)) {
+                    $string = '?';
                 }
 
-                $highlight = $string . "highlight=" . urlencode($highlightInput);
+                $highlight = $string . 'highlight=' . urlencode($highlightInput);
             }
 
-            header("Location: " . htmlspecialchars_decode(get_post_link($newpost['pid'],
-                    $thread['tid'])) . $highlight . "#pid{$newpost['pid']}");
+            header('Location: ' . htmlspecialchars_decode(get_post_link($newpost['pid'], $thread['tid'])) . $highlight . "#pid{$newpost['pid']}");
             exit;
         }
     }
@@ -274,91 +348,113 @@ class unreadPosts
     {
         global $mybb;
 
-        if (self::getUserValue('uid') == 0 || self::getInput('action') !== 'unreadPosts_markThread' || self::getInput('tid', MyBB::INPUT_INT) == 0) {
+        if (self::getInput('action') !== 'unreadPosts_markThread') {
             return;
         }
 
-        if ($mybb->request_method !== 'post' || verify_post_check(self::getInput('my_post_key'), true) !== true) {
-            return;
+        header('Content-type: application/json; charset=UTF-8');
+
+        $isBoardClosed = !empty($mybb->settings['boardclosed']) && empty($mybb->usergroup['canviewboardclosed']);
+        $uid = self::getUserValue('uid');
+        $tid = self::getInput('tid', MyBB::INPUT_INT);
+
+        if ($isBoardClosed
+            || $uid <= 0
+            || empty($mybb->settings['threadreadcut'])
+            || $mybb->request_method !== 'post'
+            || verify_post_check(self::getInput('my_post_key'), true) !== true
+            || $tid <= 0) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
         }
 
-        $thread = get_thread(self::getInput('tid', MyBB::INPUT_INT));
-        if ($thread) {
-            self::markThreadRead($thread['tid'], $thread['fid'], time(), true);
+        $thread = get_thread($tid);
+        if (empty($thread['tid']) || empty($thread['fid'])) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
         }
+
+        $fid = (int)$thread['fid'];
+        $forum = get_forum($fid);
+        if (!$forum || $forum['type'] !== 'f') {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
+        }
+
+        $forumpermissions = forum_permissions($fid);
+        if (empty($forumpermissions['canview']) || empty($forumpermissions['canviewthreads'])) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
+        }
+
+        if (!empty($forumpermissions['canonlyviewownthreads']) && (int)$thread['uid'] !== $uid) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
+        }
+
+        if (!forum_password_validated($forum, true, true)) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
+        }
+
+        $ismod = is_moderator($fid);
+        $canViewUnapproved = $ismod && is_moderator($fid, 'canviewunapprove');
+        $canViewDeleted = $ismod && is_moderator($fid, 'canviewdeleted');
+        $ownUnapprovedAllowed = !empty($mybb->settings['showownunapproved']) && (int)$thread['visible'] === 0 && (int)$thread['uid'] === $uid;
+
+        if (((int)$thread['visible'] !== 1 && !$ismod && !$ownUnapprovedAllowed)
+            || ((int)$thread['visible'] === 0 && !$canViewUnapproved && !$ownUnapprovedAllowed)
+            || ((int)$thread['visible'] === -1 && !$canViewDeleted)) {
+            http_response_code(403);
+            echo json_encode(['ok' => false]);
+            exit;
+        }
+
+        self::markThreadRead($thread['tid'], $fid, TIME_NOW, true);
+        echo json_encode(['ok' => true]);
+        exit;
     }
 
 
     /**
-     * Action for ajax request for upadate counter
+     * Action for ajax request to update counter
      *
      */
     public static function xmlhttpGetUnreads()
     {
-        global $db, $mybb, $templates, $lang;
+        global $lang, $mybb, $templates;
 
-        if (self::getUserValue('uid') == 0 || self::getInput('action') !== 'unreadPosts_getUnreads') {
+        if (self::getInput('action') !== 'unreadPosts_getUnreads') {
             return;
         }
 
-        // Enabled?
+        $isBoardClosed = !empty($mybb->settings['boardclosed']) && empty($mybb->usergroup['canviewboardclosed']);
+        if ($isBoardClosed || self::getUserValue('uid') <= 0 || empty($mybb->settings['threadreadcut'])) {
+            http_response_code(403);
+            exit;
+        }
+
         if (!self::getConfig('StatusCounter')) {
-            return;
+            http_response_code(204);
+            exit;
         }
 
-        $lang->load("unreadPosts");
-        self::$fid = self::getInput('fid', MyBB::INPUT_INT);
+        $lang->load('unreadPosts');
+        $templates->cache('unreadPosts_link,unreadPosts_counter,unreadPosts_linkCounter,unreadPosts_noData');
 
-        // Prepare sql statements
-        self::buildSQLWhere();
+        self::$fid = self::getConfig('FidMode') ? self::getInput('fid', MyBB::INPUT_INT) : 0;
 
-        // Make a query to calculate unread posts
-        $sql = "SELECT 1
-                FROM " . TABLE_PREFIX . "posts p
-                INNER JOIN " . TABLE_PREFIX . "threads t ON (p.tid = t.tid)
-                LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.uid = " . self::getUserValue('uid') . " AND t.tid = tr.tid)
-                LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.uid = " . self::getUserValue('uid') . " AND t.fid = fr.fid)
-                WHERE p.visible = 1 
-                  AND " . self::$where . "
-                  AND " . self::getUnreadDatelineWhere('p.dateline') . "
-                LIMIT " . self::buildSQLLimit();
-        $result = $db->query($sql);
-        $numUnreads = (int)$db->num_rows($result);
+        $content = self::renderUnreadLink(true);
 
-        // Change counter
-        if ($numUnreads > self::$limit) {
-            $numUnreads = ($numUnreads - 1) . '+';
-        }
-
-        header("Content-type: text/html; charset=UTF-8");
-        $content = '';
-        $unreadPostsCounter = '';
-
-        // Hide link
-        if (self::getConfig('StatusCounterHide') && $numUnreads == 0) {
-            eval("\$content = \"" . $templates->get("unreadPosts_noData") . "\";");
-            echo $content;
-            return;
-        }
-
-        // Link without counter
-        if (!self::getConfig('StatusCounter') || !self::isPageCounterAllowed()) {
-            eval("\$content = \"" . $templates->get("unreadPosts_link") . "\";");
-            echo $content;
-            return;
-        }
-
-        // Link with counter
-        eval("\$unreadPostsCounter = \"" . $templates->get("unreadPosts_counter") . "\";");
-        if ($numUnreads > 0 || self::getConfig('StatusCounterHide') == 0) {
-            eval("\$content = \"" . $templates->get("unreadPosts_linkCounter") . "\";");
-        }
-
-        if (self::$fid) {
-            $content = str_replace('?action=unreads', "?action=unreads&fid=" . self::$fid, $content);
-        }
-
+        header('Content-type: text/html; charset=UTF-8');
         echo $content;
+        exit;
     }
 
 
@@ -370,60 +466,76 @@ class unreadPosts
      */
     public static function analyzePostbit(&$post)
     {
-        global $lang, $mybb, $templates, $pids;
-        static $tpl_indicator;
+        global $lang, $templates;
+        static $tpl_indicator = null;
 
-        // Compatibility with guys who can't use hooks
-        if (THIS_SCRIPT !== 'showthread.php' && isset($pids) && !self::$already_marked) {
-            $pids_clean = str_replace('pid IN(', '', $pids);
-            $pids_clean = str_replace(')', '', $pids_clean);
-            $pids_clean = str_replace("'", '', $pids_clean);
-            $pids_clean = explode(',', $pids_clean);
-            $pids_clean = array_map('intval', $pids_clean);
-            $pid = max($pids_clean);
-
-            if ($post_row = get_post($pid)) {
-                self::markThreadRead($post_row['tid'], $post_row['fid'], $post_row['dateline']);
-                self::$already_marked = true;
-            }
+        if (!defined('THIS_SCRIPT') || THIS_SCRIPT !== 'showthread.php') {
+            return $post;
         }
 
-        // Save last seen post id
-        if ($post['dateline'] > self::$lastPostTime) {
-            self::$lastPostTime = $post['dateline'];
+        // Save last seen post dateline
+        if (!empty($post['dateline']) && (int)$post['dateline'] > self::$lastPostTime) {
+            self::$lastPostTime = (int)$post['dateline'];
         }
 
         // Is marker enabled?
         if (!self::getConfig('StatusPostbitMark')) {
-            return;
+            return $post;
         }
 
         // Generate indicator for template
         $post['is_unread'] = '';
-        if (self::$readTime < $post['dateline']) {
-            if (empty($tpl_indicator)) {
-                eval("\$tpl_indicator .= \"" . $templates->get("unreadPosts_postbit") . "\";");
+        if (!empty($post['dateline']) && self::$readTime < (int)$post['dateline'] && isset($post['posturl'])) {
+            if ($tpl_indicator === null) {
+                if (empty($lang->unreadPostsMarker)) {
+                    $lang->load('unreadPosts');
+                }
+                eval("\$tpl_indicator = \"" . $templates->get("unreadPosts_postbit") . "\";");
             }
 
             $post['posturl'] = str_replace('<!-- IS_UNREAD -->', $tpl_indicator, $post['posturl']);
         }
+
+        return $post;
     }
 
 
     /**
-     * Compare last post time with thread read time and update its.
+     * Compare last post time with thread read time and update or revert it.
      *
      */
     public static function markShowthreadLinear()
     {
-        global $fid, $thread, $tid;
+        global $db, $fid, $mybb, $thread, $tid;
 
-        if (self::$lastPostTime > self::$readTime) {
-            self::markThreadRead($tid, $fid, self::$lastPostTime);
-            self::$already_marked = true;
+        $tid = (int)$tid ?: (!empty($thread['tid']) ? (int)$thread['tid'] : 0);
+        $fid = (int)$fid ?: (!empty($thread['fid']) ? (int)$thread['fid'] : 0);
+        $uid = self::getUserValue('uid');
+
+        if (!$tid || !$fid || !$uid || empty($mybb->settings['threadreadcut'])) {
+            return;
         }
 
-        if (!empty($thread['lastpost']) && self::$lastPostTime > 0 && (int)$thread['lastpost'] > self::$lastPostTime) {
+        $threadLastPost = !empty($thread['lastpost']) ? (int)$thread['lastpost'] : 0;
+
+        if (self::$lastPostTime > self::$readTime) {
+            self::markThreadRead($tid, $fid, self::$lastPostTime, false);
+            self::$already_marked = true;
+
+            if ($threadLastPost > self::$lastPostTime) {
+                add_shutdown(['unreadPosts', 'restoreForumReadTime'], [$fid]);
+            } elseif (self::fetchForumUnreadCount($fid) === 0) {
+                require_once MYBB_ROOT . 'inc/functions_indicators.php';
+                mark_forum_read($fid);
+            }
+        } elseif ($threadLastPost > self::$readTime) {
+            // Core mark_thread_read() already wrote TIME_NOW; restore prior thread read state
+            if (self::$hadThreadRead && self::$threadReadTime > 0) {
+                self::markThreadRead($tid, $fid, self::$threadReadTime, false);
+            } else {
+                $db->delete_query('threadsread', "tid = '{$tid}' AND uid = '{$uid}'");
+            }
+
             add_shutdown(['unreadPosts', 'restoreForumReadTime'], [$fid]);
         }
     }
@@ -438,12 +550,21 @@ class unreadPosts
         if (empty($data->pid)) {
             return;
         }
+
+        if (isset($data->return_values['visible']) && (int)$data->return_values['visible'] === -2) {
+            return;
+        }
+
         $post = get_post($data->pid);
         if (empty($post['tid']) || empty($post['fid'])) {
             return;
         }
 
-        $newTime = time();
+        if ((int)$post['visible'] === -2 || (int)$post['uid'] !== self::getUserValue('uid')) {
+            return;
+        }
+
+        $newTime = max(TIME_NOW, (int)$post['dateline']);
         self::$readTime = $newTime;
         self::markThreadRead($post['tid'], $post['fid'], $newTime, true);
         self::$already_marked = true;
@@ -451,27 +572,36 @@ class unreadPosts
 
 
     /**
-     * Update user lastmark field after mark all forums read and registration.
+     * Set initial lastmark during user insertion (registration / ACP / UserDataHandler).
+     *
+     */
+    public static function setNewUserLastmark(&$userhandler)
+    {
+        if (isset($userhandler->user_insert_data) && is_array($userhandler->user_insert_data)) {
+            $userhandler->user_insert_data['lastmark'] = TIME_NOW;
+        }
+    }
+
+
+    /**
+     * Update user lastmark field after mark all forums read.
      *
      */
     public static function updateLastmark()
     {
-        global $db, $mybb, $user_info;
+        global $db, $mybb;
 
-        $time = time();
-
-        // For new members
-        if (isset($user_info['uid'])) {
-            $db->update_query("users", array('lastmark' => $time), "uid = '{$user_info['uid']}'");
-        } // For already logged in
-        else {
-            $uid = self::getUserValue('uid');
-            $db->update_query("users", array('lastmark' => $time), "uid = '{$uid}'");
-
-            // Delete old read data
-            $db->delete_query('threadsread', "uid = '{$uid}'");
-            $db->delete_query('forumsread', "uid = '{$uid}'");
+        $uid = self::getUserValue('uid');
+        if ($uid <= 0) {
+            return;
         }
+
+        $time = TIME_NOW;
+        $db->update_query('users', ['lastmark' => $time], "uid = '{$uid}'");
+        $mybb->user['lastmark'] = $time;
+
+        // Delete old per-thread read data; forumsread is updated by mark_all_forums_read().
+        $db->delete_query('threadsread', "uid = '{$uid}'");
     }
 
 
@@ -481,7 +611,7 @@ class unreadPosts
      */
     public static function cleanupForumReadData()
     {
-        global $db, $mybb;
+        global $db;
 
         $fid = self::getInput('fid', MyBB::INPUT_INT);
         $uid = self::getUserValue('uid');
@@ -502,78 +632,80 @@ class unreadPosts
      */
     public static function doSearch()
     {
-        global $db, $lang, $mybb, $plugins, $session;
+        global $db, $lang, $plugins;
 
         if (self::getInput('action') !== 'unreads') {
             return;
         }
 
         // Prepare sql statements
-        self::buildSQLWhere();
+        $where = self::buildSQLWhere();
+        $uid = self::getUserValue('uid');
 
         // Make a query to search topics with unread posts
         $sql = "SELECT t.tid
                 FROM " . TABLE_PREFIX . "threads t
-                LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.uid = " . self::getUserValue('uid') . " AND t.tid = tr.tid)
-                LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.uid = " . self::getUserValue('uid') . " AND t.fid = fr.fid)
-                WHERE " . self::$where . "
+                LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.uid = {$uid} AND t.tid = tr.tid)
+                LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.uid = {$uid} AND t.fid = fr.fid)
+                WHERE {$where}
                     AND " . self::getUnreadDatelineWhere('t.lastpost') . "
-                ORDER BY t.dateline DESC
+                ORDER BY t.lastpost DESC
                 LIMIT 500";
         $result = $db->query($sql);
 
-        // Build a unread topics list
+        // Build unread topics list
         $tids = [];
         while ($row = $db->fetch_array($result)) {
-            $tids[] = $row['tid'];
+            $tids[] = (int)$row['tid'];
         }
 
-        // Decide and make a where statement
-        if (count($tids) > 0) {
-            self::$where = 't.tid IN (' . implode(',', $tids) . ')';
-        } else {
-            self::$where = '1 < 0';
+        if (empty($tids)) {
+            error($lang->error_nosearchresults);
         }
 
-        // Use mybb built-in search engine system
-        $sid = md5(uniqid(microtime(), 1));
-        $searcharray = array(
-            "sid" => $db->escape_string($sid),
-            "uid" => self::getUserValue('uid'),
-            "dateline" => TIME_NOW,
-            "ipaddress" => self::getPackedIpAddress(),
-            "threads" => '',
-            "posts" => '',
-            "resulttype" => "threads",
-            "querycache" => $db->escape_string(self::$where),
-            "keywords" => ''
-        );
+        $queryCache = 't.tid IN (' . implode(',', $tids) . ')';
 
-        $plugins->run_hooks("search_do_search_process");
-        $db->insert_query("searchlog", $searcharray);
+        // Use MyBB built-in search engine system
+        $sid = md5(uniqid((string)microtime(), true));
+        $searcharray = [
+            'sid' => $db->escape_string($sid),
+            'uid' => $uid,
+            'dateline' => TIME_NOW,
+            'ipaddress' => self::getPackedIpAddress(),
+            'threads' => '',
+            'posts' => '',
+            'resulttype' => 'threads',
+            'querycache' => $db->escape_string($queryCache),
+            'keywords' => '',
+        ];
+
+        $plugins->run_hooks('search_do_search_process');
+        $db->insert_query('searchlog', $searcharray);
         redirect("search.php?action=results&sid={$sid}", $lang->redirect_searchresults);
     }
 
 
     /**
-     * Add thread start date to search results
+     * Add thread start date and mark-read hooks to search results
      *
      */
     public static function modifySearchResultThread()
     {
         global $last_read, $mybb, $thread, $templates;
 
+        $thread['unreadPosts_thread'] = '';
+        $thread['startdate'] = '';
+
         // Change class for xmlhttp
-        if ($thread['lastpost'] > $last_read && $last_read) {
-            $thread['unreadPosts_thread'] = " thread_unread\" id=\"thread{$thread['tid']}";
-        }
-        else {
-            $thread['unreadPosts_thread'] = '';
+        if (self::getUserValue('uid') > 0 && !empty($mybb->settings['threadreadcut'])) {
+            $effectiveLastRead = max((int)$last_read, self::getEffectiveLastmark());
+            if (!empty($thread['lastpost']) && (int)$thread['lastpost'] > $effectiveLastRead) {
+                $thread['unreadPosts_thread'] = " thread_unread\" id=\"thread{$thread['tid']}";
+            }
         }
 
         // Modify start date
-        $thread['startdate'] = '';
-        if (self::getConfig('ThreadStartDate')) {
+        if (self::getConfig('ThreadStartDate') && isset($thread['dateline'])) {
             $thread['startdate_date'] = my_date($mybb->settings['dateformat'], $thread['dateline']);
             $thread['startdate_time'] = my_date($mybb->settings['timeformat'], $thread['dateline']);
 
@@ -583,102 +715,78 @@ class unreadPosts
 
 
     /**
-     * Change links action from lastpost to unread and display link to search unreads
+     * Inject CSS, JS, mark-all link, and unread posts counter/link into page output
      *
-     * @param strong $content Page content
+     * @param string $content Page content
+     * @return string Modified page content
      */
     public static function modifyOutput(&$content)
     {
-        global $db, $lang, $mybb, $postcount, $templates, $threadcount;
-        $lang->load("unreadPosts");
+        global $lang, $mybb, $postcount, $templates, $threadcount;
+        $lang->load('unreadPosts');
 
-        // Post marker class
-        if (THIS_SCRIPT === 'showthread.php' || THIS_SCRIPT === 'search.php') {
+        // Post marker CSS
+        if (strpos($content, '<!-- UNREADPOSTS_CSS -->') !== false) {
             $css_code = '';
-            eval("\$css_code .= \"" . $templates->get("unreadPosts_threadCSSCode") . "\";");
+            if (defined('THIS_SCRIPT') && (THIS_SCRIPT === 'showthread.php' || THIS_SCRIPT === 'search.php')) {
+                eval("\$css_code = \"" . $templates->get("unreadPosts_threadCSSCode") . "\";");
+            }
             $content = str_replace('<!-- UNREADPOSTS_CSS -->', $css_code, $content);
         }
 
-        // Add code for ajax refresh
-        $enable_ajax = false;
-        if (self::isPageCounterAllowed()
-            && self::getConfig('CounterRefresh')
-            && self::getConfig('StatusCounter')) {
-            $enable_ajax = true;
-        }
+        // Add code for ajax refresh & search mark-as-read
+        if (strpos($content, '<!-- UNREADPOSTS_JS -->') !== false) {
+            $enableAjax = self::isPageCounterAllowed()
+                && self::getConfig('CounterRefresh')
+                && self::getConfig('StatusCounter');
+            $needsJs = $enableAjax || (defined('THIS_SCRIPT') && THIS_SCRIPT === 'search.php');
 
-        // XMLHTTP actions
-        $code = "\n\r<script src=\"jscripts/unreadPosts.js\"></script>\n\r";
-        $code .= "<script>\n\r";
-        $code .= "unreadPosts.postKey = '" . addslashes($mybb->post_code) . "';\n\r";
-        $code .= "</script>\n\r";
-        if ($enable_ajax) {
-            $code .= "<script>\n\r";
-            $code .= "unreadPosts.interval = " . self::getConfig("CounterRefreshInterval") . ";\n\r";
-            $code .= "unreadPosts.enable = true;\n\r";
-            $code .= "unreadPosts.fid = " . self::$fid . ";\n\r";
-            $code .= "unreadPosts.updateCounter();\n\r";
-            $code .= "</script>";
+            $code = '';
+            if ($needsJs) {
+                $assetUrl = rtrim(!empty($mybb->asset_url) ? $mybb->asset_url : (string)$mybb->settings['bburl'], '/');
+                $bburl = rtrim((string)$mybb->settings['bburl'], '/');
+                $scriptSrc = ($assetUrl !== '' ? $assetUrl . '/' : '') . 'jscripts/unreadPosts.js?ver=201';
+                $rawInterval = (int)self::getConfig('CounterRefreshInterval');
+                $interval = $rawInterval > 0 ? max(5, $rawInterval) : 30;
+                $postKeyJs = json_encode((string)$mybb->post_code, JSON_HEX_TAG);
+                $rootUrlJs = json_encode($bburl, JSON_HEX_TAG);
+                $fidJs = self::getConfig('FidMode') ? (int)self::$fid : 0;
+
+                $code = "\n<script src=\"{$scriptSrc}\"></script>\n";
+                $code .= "<script>\n";
+                $code .= "unreadPosts.postKey = {$postKeyJs};\n";
+                $code .= "unreadPosts.rootUrl = {$rootUrlJs};\n";
+                if ($enableAjax) {
+                    $code .= "unreadPosts.interval = {$interval};\n";
+                    $code .= "unreadPosts.enable = true;\n";
+                    $code .= "unreadPosts.fid = {$fidJs};\n";
+                    $code .= "unreadPosts.start();\n";
+                }
+                $code .= "</script>";
+            }
+            $content = str_replace('<!-- UNREADPOSTS_JS -->', $code, $content);
         }
-        $content = str_replace('<!-- UNREADPOSTS_JS -->', $code, $content);
 
         // Mark all threads read link in search results
-        $mark_link = '';
-        if (self::getConfig('MarkAllReadLink') && THIS_SCRIPT === 'search.php'
-            && ((int)$postcount > 0 || (int)$threadcount > 0)) {
-            $post_code_string = "&amp;my_post_key={$mybb->post_code}";
-            eval("\$mark_link .= \"" . $templates->get("unreadPosts_markAllReadLink") . "\";");
+        if (strpos($content, '<!-- UNREADPOSTS_MARKALL -->') !== false) {
+            $mark_link = '';
+            if (self::getConfig('MarkAllReadLink')
+                && defined('THIS_SCRIPT')
+                && THIS_SCRIPT === 'search.php'
+                && ((int)$postcount > 0 || (int)$threadcount > 0)) {
+                $post_code_string = "&amp;my_post_key={$mybb->post_code}";
+                eval("\$mark_link = \"" . $templates->get("unreadPosts_markAllReadLink") . "\";");
+            }
             $content = str_replace('<!-- UNREADPOSTS_MARKALL -->', $mark_link, $content);
         }
 
-        // Prepare sql statements
-        self::buildSQLWhere();
-
-        // Make a query to calculate unread posts
-        $sql = "SELECT 1
-                FROM " . TABLE_PREFIX . "posts p
-                INNER JOIN " . TABLE_PREFIX . "threads t ON (p.tid = t.tid)
-                LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.uid = " . self::getUserValue('uid') . " AND t.tid = tr.tid)
-                LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.uid = " . self::getUserValue('uid') . " AND t.fid = fr.fid)
-                WHERE p.visible = 1 
-                  AND " . self::$where . "
-                  AND " . self::getUnreadDatelineWhere('p.dateline') . "
-                LIMIT " . self::buildSQLLimit();
-        $result = $db->query($sql);
-        $numUnreads = (int)$db->num_rows($result);
-        $unreadPosts = '';
-        $unreadPostsCounter = '';
-
-        // Change counter
-        if ($numUnreads > self::$limit) {
-            $numUnreads = ($numUnreads - 1) . '+';
-        }
-
-        // Hide link
-        if (self::getConfig('StatusCounterHide') && $numUnreads == 0) {
-            eval("\$unreadPosts .= \"" . $templates->get("unreadPosts_noData") . "\";");
-            $content = str_replace('<!-- UNREADPOSTS_LINK -->', $unreadPosts, $content);
-            return;
-        }
-
-        // Link without counter
-        $unreadPosts = '';
-        if (!self::getConfig('StatusCounter') || !self::isPageCounterAllowed()) {
-            eval("\$unreadPosts .= \"" . $templates->get("unreadPosts_link") . "\";");
-            $content = str_replace('<!-- UNREADPOSTS_LINK -->', $unreadPosts, $content);
-            return;
-        }
-
-        // Link with counter
-        eval("\$unreadPostsCounter = \"" . $templates->get("unreadPosts_counter") . "\";");
-        if ($numUnreads > 0 || self::getConfig('StatusCounterHide') == 0) {
-            eval("\$unreadPosts .= \"" . $templates->get("unreadPosts_linkCounter") . "\";");
+        // Unread link and counter (skip SQL query entirely if placeholder is absent)
+        if (strpos($content, '<!-- UNREADPOSTS_LINK -->') !== false) {
+            $unreadPosts = self::renderUnreadLink(true);
             $content = str_replace('<!-- UNREADPOSTS_LINK -->', $unreadPosts, $content);
         }
 
-        if (self::$fid) {
-            $content = str_replace('?action=unreads', "?action=unreads&fid=" . self::$fid, $content);
-        }
+        return $content;
     }
 
 
@@ -686,29 +794,180 @@ class unreadPosts
      * Get actual thread read plugin data
      *
      */
-    public static function getReadTime()
+    public static function getReadTime($tid = 0, $fid = 0)
     {
-        global $db, $fid, $lang, $mybb, $thread;
+        global $db, $lang, $mybb, $thread;
 
         if (!empty(self::$readTime)) {
             return self::$readTime;
         }
 
-        // Load lang file to showthread
-        $lang->load("unreadPosts");
+        $tid = (int)$tid ?: (!empty($thread['tid']) ? (int)$thread['tid'] : 0);
+        $globalFid = isset($GLOBALS['fid']) ? (int)$GLOBALS['fid'] : 0;
+        $fid = (int)$fid ?: (!empty($thread['fid']) ? (int)$thread['fid'] : $globalFid);
 
-        $result = $db->simple_select('threadsread', 'dateline',
-            "uid='" . self::getUserValue('uid') . "' AND tid='{$thread['tid']}'");
+        if (!$tid || !$fid) {
+            return self::getEffectiveLastmark();
+        }
+
+        // Load lang file to showthread
+        $lang->load('unreadPosts');
+
+        $uid = self::getUserValue('uid');
+
+        $result = $db->simple_select(
+            'threadsread',
+            'dateline',
+            "uid='{$uid}' AND tid='{$tid}'"
+        );
         $row = $db->fetch_array($result);
+        self::$hadThreadRead = !empty($row);
         self::$threadReadTime = empty($row['dateline']) ? 0 : (int)$row['dateline'];
 
-        $result = $db->simple_select('forumsread', 'dateline', "fid='{$fid}' AND uid='" . self::getUserValue('uid') . "'");
-        $row = $db->fetch_array($result);
-        self::$hadForumRead = !empty($row);
-        self::$forumReadTime = empty($row['dateline']) ? 0 : (int)$row['dateline'];
+        $parentFids = [];
+        if (!empty($mybb->settings['readparentforums']) && function_exists('get_parent_list')) {
+            $parentList = get_parent_list($fid);
+            if (!empty($parentList)) {
+                foreach (explode(',', $parentList) as $pfid) {
+                    $pfid = (int)$pfid;
+                    if ($pfid > 0 && $pfid !== $fid) {
+                        $parentFids[$pfid] = $pfid;
+                    }
+                }
+            }
+        }
 
-        self::$readTime = max(self::$threadReadTime, self::$forumReadTime, self::getUserValue('lastmark'));
+        $allFids = array_merge([$fid], array_values($parentFids));
+        $fidIn = implode(',', array_map('intval', array_unique($allFids)));
+
+        self::$hadForumRead = false;
+        self::$forumReadTime = 0;
+        self::$parentForumReads = [];
+        foreach ($parentFids as $pfid) {
+            self::$parentForumReads[$pfid] = ['had' => false, 'dateline' => 0];
+        }
+
+        $result = $db->simple_select(
+            'forumsread',
+            'fid, dateline',
+            "uid='{$uid}' AND fid IN ({$fidIn})"
+        );
+        while ($row = $db->fetch_array($result)) {
+            $rowFid = (int)$row['fid'];
+            $dateline = empty($row['dateline']) ? 0 : (int)$row['dateline'];
+            if ($rowFid === $fid) {
+                self::$hadForumRead = true;
+                self::$forumReadTime = $dateline;
+            } elseif (isset(self::$parentForumReads[$rowFid])) {
+                self::$parentForumReads[$rowFid] = ['had' => true, 'dateline' => $dateline];
+            }
+        }
+
+        self::$readTime = max(self::$threadReadTime, self::$forumReadTime, self::getEffectiveLastmark());
         return self::$readTime;
+    }
+
+
+    /**
+     * Render unread link/counter template with optional FidMode URL filtering
+     *
+     */
+    private static function renderUnreadLink($allowCounter)
+    {
+        global $lang, $mybb, $templates;
+
+        $showCounter = $allowCounter && (bool)self::getConfig('StatusCounter') && self::isPageCounterAllowed();
+        $unreadPosts = '';
+        $unreadPostsCounter = '';
+
+        if (!$showCounter) {
+            eval("\$unreadPosts = \"" . $templates->get("unreadPosts_link") . "\";");
+        } else {
+            $numUnreads = self::countUnreadPosts();
+            if (self::getConfig('StatusCounterHide') && $numUnreads === 0) {
+                eval("\$unreadPosts = \"" . $templates->get("unreadPosts_noData") . "\";");
+            } else {
+                if ($numUnreads > self::$limit) {
+                    $numUnreads = self::$limit . '+';
+                }
+                eval("\$unreadPostsCounter = \"" . $templates->get("unreadPosts_counter") . "\";");
+                eval("\$unreadPosts = \"" . $templates->get("unreadPosts_linkCounter") . "\";");
+            }
+        }
+
+        if (self::getConfig('FidMode') && self::$fid > 0) {
+            $unreadPosts = str_replace('?action=unreads', '?action=unreads&amp;fid=' . (int)self::$fid, $unreadPosts);
+        }
+
+        return $unreadPosts;
+    }
+
+
+    /**
+     * Count unread posts up to configured limit + 1
+     *
+     * @return int
+     */
+    private static function countUnreadPosts()
+    {
+        global $db;
+
+        $where = self::buildSQLWhere();
+        $limit = self::buildSQLLimit();
+        $uid = self::getUserValue('uid');
+
+        $sql = "SELECT COUNT(*) AS unread_count
+                FROM (
+                    SELECT 1
+                    FROM " . TABLE_PREFIX . "threads t
+                    INNER JOIN " . TABLE_PREFIX . "posts p ON (p.tid = t.tid)
+                    LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.uid = {$uid} AND t.tid = tr.tid)
+                    LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.uid = {$uid} AND t.fid = fr.fid)
+                    WHERE {$where}
+                      AND p.visible = 1
+                      AND " . self::getUnreadDatelineWhere('t.lastpost') . "
+                      AND " . self::getUnreadDatelineWhere('p.dateline') . "
+                    LIMIT {$limit}
+                ) AS unread_posts_subquery";
+        $result = $db->query($sql);
+
+        return (int)$db->fetch_field($result, 'unread_count');
+    }
+
+
+    /**
+     * Count unread threads within a single forum using plugin lastmark rules
+     *
+     * @param int $fid
+     * @return int
+     */
+    private static function fetchForumUnreadCount($fid)
+    {
+        global $db;
+
+        $fid = (int)$fid;
+        $uid = self::getUserValue('uid');
+        if ($fid <= 0 || $uid <= 0) {
+            return 0;
+        }
+
+        $onlyview = '';
+        $permissions = forum_permissions($fid);
+        if (!empty($permissions['canonlyviewownthreads'])) {
+            $onlyview = " AND t.uid = '{$uid}'";
+        }
+
+        $sql = "SELECT COUNT(t.tid) AS unread_count
+                FROM " . TABLE_PREFIX . "threads t
+                LEFT JOIN " . TABLE_PREFIX . "threadsread tr ON (tr.tid = t.tid AND tr.uid = '{$uid}')
+                LEFT JOIN " . TABLE_PREFIX . "forumsread fr ON (fr.fid = t.fid AND fr.uid = '{$uid}')
+                WHERE t.visible = 1
+                  AND t.closed NOT LIKE 'moved|%'
+                  AND t.fid = '{$fid}'
+                  AND " . self::getUnreadDatelineWhere('t.lastpost') . $onlyview;
+        $result = $db->query($sql);
+
+        return (int)$db->fetch_field($result, 'unread_count');
     }
 
 
@@ -719,98 +978,101 @@ class unreadPosts
      */
     private static function isPageCounterAllowed()
     {
-        if (THIS_SCRIPT === 'xmlhttp.php') {
+        if (defined('THIS_SCRIPT') && THIS_SCRIPT === 'xmlhttp.php') {
             return true;
         }
 
-        $allowedPages = explode("\n", self::getConfig('CounterPages'));
-        $allowedPages = array_map("trim", $allowedPages);
-        for ($i = 0; $i < count($allowedPages); $i++) {
-            if ($allowedPages[$i] === '') {
-                unset($allowedPages[$i]);
+        $allowedPages = array_filter(
+            array_map('trim', explode("\n", (string)self::getConfig('CounterPages'))),
+            static function ($page) {
+                return $page !== '';
             }
-        }
+        );
 
-        if (empty($allowedPages) || in_array(THIS_SCRIPT, $allowedPages)) {
+        if (empty($allowedPages)) {
             return true;
         }
-        return false;
+
+        return defined('THIS_SCRIPT') && in_array(THIS_SCRIPT, $allowedPages, true);
     }
 
 
     /**
      * Prepare WHERE statement for unread posts search query
      *
+     * @return string
      */
     private static function buildSQLWhere()
     {
-        global $mybb;
-
-        if (self::$where != '') {
-            return;
+        if (self::$where !== '') {
+            return self::$where;
         }
 
         // Standard where
-        self::$where .= "t.visible = 1";
+        $where = 't.visible = 1';
 
-        // Search not moved
+        // Exclude moved thread redirects if enabled
         if (self::getConfig('StatusMoved')) {
-            self::$where .= " AND t.closed NOT LIKE 'moved|%'";
+            $where .= " AND t.closed NOT LIKE 'moved|%'";
         }
 
-        // Only one fid theme
-        if (self::$fid) {
-            self::$where .= " AND t.fid = '" . (int)self::$fid . "'";
+        // Only one fid forum
+        if (self::$fid > 0) {
+            $where .= " AND t.fid = '" . (int)self::$fid . "'";
         }
 
         $exceptions = self::getConfig('Exceptions');
         if (!empty($exceptions)) {
             // All forums?
             if ($exceptions == '-1') {
-                self::$where .= " AND 1 = 0";
-                return;
+                self::$where = $where . ' AND 1 = 0';
+                return self::$where;
             }
 
             $exceptions = implode(',', array_filter(array_map('intval', explode(',', $exceptions))));
             if ($exceptions !== '') {
-                self::$where .= " AND t.fid NOT IN (" . $exceptions . ")";
+                $where .= ' AND t.fid NOT IN (' . $exceptions . ')';
             }
         }
 
         // Permissions
-        $onlyusfids = array();
+        $onlyusfids = [];
 
         // Check group permissions if we can't view threads not started by us
         $group_permissions = forum_permissions();
-        foreach ($group_permissions as $fid => $forum_permissions) {
-            if (!empty($forum_permissions['canonlyviewownthreads'])) {
-                $onlyusfids[] = (int)$fid;
+        if (is_array($group_permissions)) {
+            foreach ($group_permissions as $fid => $forum_permissions) {
+                if (!empty($forum_permissions['canonlyviewownthreads'])) {
+                    $onlyusfids[] = (int)$fid;
+                }
             }
         }
         if (!empty($onlyusfids)) {
-            self::$where .= " AND ((t.fid IN(" . implode(',',
-                    $onlyusfids) . ") AND t.uid='" . self::getUserValue('uid') . "') OR t.fid NOT IN(" . implode(',',
-                    $onlyusfids) . "))";
+            $onlyUsList = implode(',', $onlyusfids);
+            $where .= " AND ((t.fid IN({$onlyUsList}) AND t.uid='" . self::getUserValue('uid') . "') OR t.fid NOT IN({$onlyUsList}))";
         }
 
         // Unsearchable forums
         if (!function_exists('get_unsearchable_forums')) {
-            require_once MYBB_ROOT . "inc/functions_search.php";
+            require_once MYBB_ROOT . 'inc/functions_search.php';
         }
 
-        global $permissioncache, $unsearchableforums;
-        $permissioncache = $unsearchableforums = false;
+        global $unsearchableforums;
+        $unsearchableforums = '';
 
         $unsearchforums = get_unsearchable_forums();
         if ($unsearchforums) {
-            self::$where .= " AND t.fid NOT IN ($unsearchforums)";
+            $where .= " AND t.fid NOT IN ($unsearchforums)";
         }
 
         // Inactive forums
         $inactiveforums = get_inactive_forums();
         if ($inactiveforums) {
-            self::$where .= " AND t.fid NOT IN ($inactiveforums)";
+            $where .= " AND t.fid NOT IN ($inactiveforums)";
         }
+
+        self::$where = $where;
+        return self::$where;
     }
 
 
@@ -826,7 +1088,7 @@ class unreadPosts
         }
 
         $limit = (int)self::getConfig('Limit');
-        if (!$limit || $limit > 10000) {
+        if ($limit <= 0 || $limit > 10000) {
             $limit = 500;
         }
 
@@ -855,17 +1117,32 @@ class unreadPosts
 
 
     /**
-     * Show ACP notice when an old modified MyBB core indicators file is detected.
+     * Show ACP notices when legacy core patch or disabled threadreadcut is detected.
      *
      */
     public static function showLegacyCorePatchNotice()
     {
-        global $lang;
+        global $lang, $mybb, $page;
+
+        if (!isset($page->extra_messages) || !is_array($page->extra_messages)) {
+            $page->extra_messages = [];
+        }
 
         $indicatorsFile = MYBB_ROOT . 'inc/functions_indicators.php';
         if (is_readable($indicatorsFile) && strpos((string)file_get_contents($indicatorsFile), 'Unread posts MOD') !== false) {
-            $lang->load("unreadPosts");
-            flash_message($lang->unreadPostsLegacyCorePatchWarning, 'error');
+            $lang->load('unreadPosts');
+            $page->extra_messages[] = [
+                'message' => $lang->unreadPostsLegacyCorePatchWarning,
+                'type' => 'error',
+            ];
+        }
+
+        if (unreadPosts_is_installed() && (int)($mybb->settings['threadreadcut'] ?? 0) <= 0) {
+            $lang->load('unreadPosts');
+            $page->extra_messages[] = [
+                'message' => $lang->unreadPostsThreadReadCutWarning,
+                'type' => 'error',
+            ];
         }
     }
 
@@ -888,9 +1165,9 @@ class unreadPosts
         }
 
         switch ($db->type) {
-            case "pgsql":
-            case "sqlite":
-                $db->replace_query("threadsread", ['tid' => $tid, 'uid' => $uid, 'dateline' => $markTime], ["tid", "uid"]);
+            case 'pgsql':
+            case 'sqlite':
+                $db->replace_query('threadsread', ['tid' => $tid, 'uid' => $uid, 'dateline' => $markTime], ['tid', 'uid']);
                 break;
             default:
                 $db->write_query("
@@ -899,17 +1176,15 @@ class unreadPosts
                 ");
         }
 
-        if ($markForumWhenClear) {
-            require_once MYBB_ROOT . "inc/functions_indicators.php";
-            if (fetch_unread_count($fid) == 0) {
-                mark_forum_read($fid);
-            }
+        if ($markForumWhenClear && self::fetchForumUnreadCount($fid) === 0) {
+            require_once MYBB_ROOT . 'inc/functions_indicators.php';
+            mark_forum_read($fid);
         }
     }
 
 
     /**
-     * Revert an over-eager forum read timestamp after viewing only part of a thread.
+     * Revert an over-eager forum (and parent forum) read timestamp after viewing only part of a thread.
      *
      */
     public static function restoreForumReadTime($fid)
@@ -922,22 +1197,57 @@ class unreadPosts
             return;
         }
 
-        if (self::$hadForumRead && self::$forumReadTime > 0) {
-            switch ($db->type) {
-                case "pgsql":
-                case "sqlite":
-                    $db->replace_query("forumsread", ['fid' => $fid, 'uid' => $uid, 'dateline' => self::$forumReadTime], ["fid", "uid"]);
-                    break;
-                default:
-                    $db->write_query("
-                        REPLACE INTO " . TABLE_PREFIX . "forumsread (fid, uid, dateline)
-                        VALUES('{$fid}', '{$uid}', '" . self::$forumReadTime . "')
-                    ");
+        $targets = [$fid => ['had' => self::$hadForumRead, 'dateline' => self::$forumReadTime]] + self::$parentForumReads;
+        foreach ($targets as $targetFid => $state) {
+            $targetFid = (int)$targetFid;
+            if (!$targetFid) {
+                continue;
+            }
+
+            if (!empty($state['had']) && !empty($state['dateline']) && (int)$state['dateline'] > 0) {
+                $dateline = (int)$state['dateline'];
+                switch ($db->type) {
+                    case 'pgsql':
+                    case 'sqlite':
+                        $db->replace_query(
+                            'forumsread',
+                            ['fid' => $targetFid, 'uid' => $uid, 'dateline' => $dateline],
+                            ['fid', 'uid']
+                        );
+                        break;
+                    default:
+                        $db->write_query("
+                            REPLACE INTO " . TABLE_PREFIX . "forumsread (fid, uid, dateline)
+                            VALUES('{$targetFid}', '{$uid}', '{$dateline}')
+                        ");
+                }
+            } else {
+                $db->delete_query('forumsread', "fid = '{$targetFid}' AND uid = '{$uid}'");
             }
         }
-        else {
-            $db->delete_query('forumsread', "fid = '{$fid}' AND uid = '{$uid}'");
+    }
+
+
+    /**
+     * Compute effective lastmark clamped by threadreadcut and falling back to regdate.
+     *
+     * @return int
+     */
+    private static function getEffectiveLastmark()
+    {
+        global $mybb;
+
+        $lastmark = self::getUserValue('lastmark');
+        if ($lastmark <= 0) {
+            $lastmark = self::getUserValue('regdate');
         }
+
+        if (!empty($mybb->settings['threadreadcut']) && (int)$mybb->settings['threadreadcut'] > 0) {
+            $cutoff = TIME_NOW - ((int)$mybb->settings['threadreadcut'] * 86400);
+            $lastmark = max($lastmark, $cutoff);
+        }
+
+        return (int)$lastmark;
     }
 
 
@@ -947,7 +1257,7 @@ class unreadPosts
      */
     private static function getUnreadDatelineWhere($datelineExpression)
     {
-        $lastmark = self::getUserValue('lastmark');
+        $lastmark = self::getEffectiveLastmark();
 
         return "{$datelineExpression} > " . self::ifNull('tr.dateline', $lastmark) . "
                   AND {$datelineExpression} > " . self::ifNull('fr.dateline', $lastmark) . "
@@ -1011,4 +1321,4 @@ class unreadPosts
         return isset($mybb->user[$name]) ? (int)$mybb->user[$name] : (int)$default;
     }
 
-}  
+}
